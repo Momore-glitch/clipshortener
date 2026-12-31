@@ -91,11 +91,11 @@ const API='https://clipshortener-worker.albertmomoreoluwa.workers.dev';
 const FETCH_TIMEOUT=180000;
 // 16 MiB parts reduce request overhead; the reader keeps memory bounded.
 const MIN_B2_PART_SIZE=5_000_000;
-const UPLOAD_CHUNK_SIZE=64*1024*1024; // Direct Blob uploads; no JavaScript file buffering.
+const UPLOAD_CHUNK_SIZE=16*1024*1024; // 16 MiB Worker-proxied parts; below the Worker 32 MiB proxy ceiling.
 function effectiveClipLength(){const v=$('clipLength').value;return v==='custom'?$('customClipLength').value:$('clipLength').value}
 function exportSettings(){return {quality:$('exportQuality').value,ratio:$('exportRatio').value}}
 const BATCH_UPLOAD_CONCURRENCY=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)?1:2;
-const PART_UPLOAD_CONCURRENCY=2; // Two bounded part uploads keep the connection busy.
+const PART_UPLOAD_CONCURRENCY=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)?1:2; // One in-flight part on mobile; two on desktop.
 const $=id=>document.getElementById(id);
 function safeSessionGet(key){try{return sessionStorage.getItem(key)}catch{return null}}
 function safeSessionSet(key,value){try{sessionStorage.setItem(key,value);return true}catch{return false}}
@@ -219,45 +219,39 @@ async function fetchB2WithTimeout(url,options={},timeout=300000){
 }
 async function uploadPartDirect(jobId,partNumber,blob,attempt=1){
   const expectedLength=blob.size;
+  // Send the part through our own Worker, not directly to B2. This avoids
+  // browser-to-B2 CORS preflight failures while keeping B2 credentials server-side.
+  // Read once, hash those exact bytes, and reuse the same buffer for retries.
+  const bytes=await readBlobBytes(blob,`upload part ${partNumber}`);
+  const expectedSha1=await sha1Hex(bytes);
   let lastError=null;
   for(let tryNo=attempt;tryNo<=5;tryNo++){
     try{
-      // The Worker performs the privileged B2 API call and returns a short-lived
-      // part URL. The large Blob itself goes directly from the browser to B2.
-      const urlResponse=await fetchWithTimeout(`${API}/api/upload/${encodeURIComponent(jobId)}/part-url/${partNumber}`,{},30000);
-      const urlText=await urlResponse.text();let urlData={};try{urlData=JSON.parse(urlText)}catch{}
-      if(!urlResponse.ok)throw new Error(urlData.detail||urlText||`Could not prepare upload part ${partNumber} (${urlResponse.status}).`);
-      if(!urlData.upload_url||!urlData.authorization_token)throw new Error(`Backblaze did not provide upload credentials for part ${partNumber}.`);
-
-      const response=await fetchB2WithTimeout(urlData.upload_url,{
+      const response=await fetchWithTimeout(`${API}/api/upload/${encodeURIComponent(jobId)}/part/${partNumber}`,{
         method:'POST',
         headers:{
-          'Authorization':urlData.authorization_token,
-          'X-Bz-Part-Number':String(partNumber),
-          // B2 computes the SHA-1 from the received bytes. Its returned
-          // unverified:<hash> is checked against b2_list_parts before finish.
-          'X-Bz-Content-Sha1':'do_not_verify',
-          'Content-Type':'application/octet-stream'
+          'Content-Type':'application/octet-stream',
+          'X-Content-Sha1':expectedSha1
         },
-        // Keep this as a Blob. The browser's native network stack reads it;
-        // JavaScript does not call FileReader, arrayBuffer() or stream().
-        body:blob
-      },Math.max(120000,Math.min(600000,Math.round(expectedLength/1024/1024*18000))));
+        body:bytes
+      },Math.max(90000,Math.min(300000,Math.round(expectedLength/1024/1024*12000))));
       const responseText=await response.text();let stored={};try{stored=JSON.parse(responseText)}catch{}
       if(!response.ok){
-        const error=new Error(stored.message||stored.detail||responseText||`Backblaze rejected part ${partNumber} (${response.status}).`);
+        const error=new Error(stored.detail||responseText||`Upload gateway rejected part ${partNumber} (${response.status}).`);
         error.httpStatus=response.status;
         throw error;
       }
-      const returnedHash=normaliseB2PartSha1(stored.contentSha1||stored.content_sha1);
-      if(Number(stored.partNumber)!==partNumber||Number(stored.contentLength)!==expectedLength||!returnedHash){
-        throw new Error(`Backblaze did not confirm the expected part number, byte count and checksum for part ${partNumber}.`);
+      const returnedHash=normaliseB2PartSha1(stored.content_sha1||stored.contentSha1);
+      if(stored.ok!==true||Number(stored.part_number??stored.partNumber)!==partNumber||Number(stored.content_length??stored.contentLength)!==expectedLength||returnedHash!==expectedSha1){
+        const error=new Error(`The upload gateway did not verify the expected size and SHA-1 for part ${partNumber}.`);
+        error.retryable=false;
+        throw error;
       }
       return returnedHash;
     }catch(error){
       lastError=error;
       const status=Number(error?.httpStatus||0);
-      const retryable=!status||[401,408,425,429,500,502,503,504].includes(status);
+      const retryable=error?.retryable===false?false:(!status||[408,425,429,500,502,503,504].includes(status));
       if(!retryable||tryNo>=5)break;
       await new Promise(resolve=>setTimeout(resolve,Math.min(8000,600*Math.pow(2,tryNo-1))));
     }
